@@ -70,6 +70,26 @@
             cmOnlyUsable: false,
             cmRegions: [],
             cmRegion: ""
+        },
+        // 关于 / 版本升级与更新日志弹窗：仅本次会话内存缓存（不写 localStorage）
+        versionModal: {
+            open: false,
+            view: "about",        // about | changelog
+            lastFocus: null,
+            closeTimer: 0,
+            focusTimer: 0,
+            reqSeq: 0,            // 上游版本检查请求序号：只让最新一次请求改写状态
+            currentVersion: "",   // 当前完整版本号（不带 v 前缀）
+            latestVersion: "",    // 上游最新完整版本号（不带 v 前缀）
+            workerSource: "",     // 已校验过的上游 _worker.js 原文缓存（复制按钮直接复用）
+            checkedAt: 0,         // 最近一次成功检查时间戳（TTL 5 分钟）
+            status: "idle",       // loading | outdated | latest | preview | error
+            clLoaded: false,      // 本次会话是否已成功拉取更新日志
+            clLoading: false,
+            clEntries: [],
+            clFlashTimer: 0,
+            clFlashEl: null,
+            copyResetTimer: 0
         }
     };
 
@@ -135,6 +155,7 @@
 
         footVersion: $("foot-version"),
         footVersionText: $("foot-version-text"),
+        footVersionDot: $("foot-version-dot"),
 
         modalBackdrop: $("modal-backdrop"),
         modal: $("modal"),
@@ -749,19 +770,28 @@
      * 非字符串、格式非法 / 时间戳不足 8 位 / 网络拒绝 / fetch 同步抛错或返回非 Promise
      * → 一律静默保持兜底版本号 v1.0.0，不写日志、不弹错、不触发会话失效、不阻断面板其它加载。
      */
-    function loadVersion() {
-        /* 先复位为兜底版本号：避免重试 / 换数据源时残留上一次的旧值。 */
-        showVersion(DEFAULT_VERSION);
-        /* 整条链包 try：window.fetch 同步抛错也不能从 boot() 冒出未捕获异常。 */
+    /** 公开 /version 请求原语：供页脚版本号与弹窗当前版本补拉共用（非 Promise / 抛错 / 拒绝一律归一 null）。 */
+    function requestPublicVersionJson() {
         try {
-            fetch("/version", {
+            return fetch("/version", {
                 method: "GET",
                 credentials: "same-origin",
                 cache: "no-store"
             }).then(function (res) {
                 if (!res || !res.ok) return null;
                 return res.json().catch(function () { return null; });
-            }).then(function (body) {
+            }).catch(function () { return null; });
+        } catch (e) {
+            return Promise.resolve(null);
+        }
+    }
+
+    function loadVersion() {
+        /* 先复位为兜底版本号：避免重试 / 换数据源时残留上一次的旧值。 */
+        showVersion(DEFAULT_VERSION);
+        /* 整条链包 try：同步抛错也不能从 boot() 冒出未捕获异常。 */
+        try {
+            requestPublicVersionJson().then(function (body) {
                 var versionText = body && typeof body.Version === "string" ? body.Version : "";
                 showVersion(body ? shortVersion(body.Version) : "");
                 state.chain.version = versionText;
@@ -774,7 +804,7 @@
                 showVersion(DEFAULT_VERSION);
             });
         } catch (e) {
-            /* 同步抛错 / 返回非 Promise：回落到兜底版本号，不影响面板其它加载 */
+            /* 同步抛错：回落到兜底版本号，不影响面板其它加载 */
             showVersion(DEFAULT_VERSION);
         }
     }
@@ -1923,10 +1953,818 @@
         };
     }
 
+    /* ------------------------------ 关于 / 版本升级与更新日志弹窗 ------------------------------ */
+
+    var WORKER_SRC_URL = "https://raw.githubusercontent.com/CMToolbox/Warp.yaml/main/_worker.js";
+    var CHANGELOG_URL = "https://raw.githubusercontent.com/CMToolbox/Warp.yaml/main/CHANGELOG";
+    var VERSION_CHECK_TTL = 5 * 60 * 1000; // 上游最新版本结果缓存 5 分钟（仅成功结果计入）
+    var FULL_VERSION_RE = /^\d+\.\d+\.\d{8,}$/;
+    var HTML_ERROR_PAGE_RE = /^\s*<(!doctype|html)/i;
+    var PAGES_ZIP_URL = "https://github.com/CMToolbox/Warp.yaml/archive/refs/heads/main.zip";
+    var PAGES_ZIP_REPO_PATH = "/CMToolbox/Warp.yaml/archive/refs/heads/main.zip";
+
+    var versionModal = state.versionModal;
+    var vmEls = {};
+
+    /** 缓存版本弹窗相关 DOM 引用（脚本在 body 尾部执行，节点已存在）。 */
+    function cacheVersionModalEls() {
+        vmEls = {
+            backdrop: $("version-modal-backdrop"),
+            modal: $("version-modal"),
+            aboutView: $("version-about-view"),
+            clView: $("version-changelog-view"),
+            titleAbout: $("version-modal-title"),
+            titleCl: $("version-cl-title"),
+            compare: $("version-compare"),
+            copyBtn: $("version-copy-worker-btn"),
+            copyUse: $("version-copy-worker-use"),
+            zipBtn: $("version-dl-zip-btn"),
+            openClBtn: $("version-open-changelog-btn"),
+            backAboutBtn: $("version-back-about-btn"),
+            jumpLatestBtn: $("version-jump-latest"),
+            jumpCurrentBtn: $("version-jump-current"),
+            legendNote: $("version-cl-legend-note"),
+            clScroll: $("version-cl-scroll")
+        };
+    }
+
+    function clearNode(node) {
+        if (!node) return;
+        while (node.firstChild) node.removeChild(node.firstChild);
+    }
+
+    function vmNode(tag, className, text) {
+        var node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined && text !== null) node.textContent = String(text);
+        return node;
+    }
+
+    /** 聚焦元素但不带动页面滚动（旧浏览器不支持 focus options 时回退普通 focus）。 */
+    function focusElementQuietly(node) {
+        if (!node || typeof node.focus !== "function") return;
+        try {
+            node.focus({ preventScroll: true });
+        } catch (e) {
+            try { node.focus(); } catch (e2) { /* 忽略不可聚焦节点 */ }
+        }
+    }
+
+    function stripVersionPrefix(raw) {
+        return typeof raw === "string" ? raw.trim().replace(/^v/i, "") : "";
+    }
+
+    /** 归一化 CHANGELOG 分组徽标：ADD / Change / Debug 大小写不敏感，未知或缺失归 Change。 */
+    function changelogGroupMeta(tagRaw) {
+        var key = String(tagRaw || "").trim().toLowerCase();
+        if (key === "add") return { tag: "ADD", cls: "is-add" };
+        if (key === "debug") return { tag: "Debug", cls: "is-debug" };
+        return { tag: "Change", cls: "is-change" };
+    }
+
+    /* ---------- 版本对比状态 ---------- */
+
+    function buildVersionChip(className, text, withDot) {
+        var chip = vmNode("span", className);
+        if (withDot) chip.appendChild(vmNode("span", "chip-dot"));
+        chip.appendChild(document.createTextNode(text));
+        return chip;
+    }
+
+    /** 对比当前与上游完整构建号：统一走 chainBuildNumber 提取末段数字比较，不直接比字符串。 */
+    function computeVersionStatus(currentRaw, latestRaw) {
+        var curBuild = chainBuildNumber(stripVersionPrefix(currentRaw));
+        var latestBuild = chainBuildNumber(latestRaw);
+        if (curBuild < latestBuild) return "outdated";
+        if (curBuild > latestBuild) return "preview";
+        return "latest";
+    }
+
+    /** 从 _worker.js 首 1000 字符解析 const Version / Build 拼成完整版本号并校验合法性。 */
+    function parseUpstreamVersion(sourceText) {
+        if (typeof sourceText !== "string" || !sourceText || HTML_ERROR_PAGE_RE.test(sourceText)) return "";
+        var head = sourceText.slice(0, 1000);
+        var verMatch = /\bVersion\s*=\s*['"]([^'"]+)['"]/.exec(head);
+        var buildMatch = /\bBuild\s*=\s*['"]([^'"]+)['"]/.exec(head);
+        if (!verMatch || !buildMatch) return "";
+        var majorMinor = stripVersionPrefix(verMatch[1]);
+        var buildDigits = buildMatch[1].replace(/\D+/g, "");
+        var full = majorMinor + "." + buildDigits;
+        return FULL_VERSION_RE.test(full) ? full : "";
+    }
+
+    /** 当前完整版本号：优先 state.chain.version；缺失/非法时补拉 /version，再兜底页脚短号或 1.0.0。 */
+    async function ensureCurrentVersion() {
+        var fromChain = stripVersionPrefix(state.chain.version);
+        if (FULL_VERSION_RE.test(fromChain)) {
+            versionModal.currentVersion = fromChain;
+            return fromChain;
+        }
+        try {
+            var body = await requestPublicVersionJson();
+            var fromApi = stripVersionPrefix(body && typeof body.Version === "string" ? body.Version : "");
+            if (FULL_VERSION_RE.test(fromApi)) {
+                versionModal.currentVersion = fromApi;
+                return fromApi;
+            }
+        } catch (e) {
+            /* 补拉失败不影响弹窗打开，落到下面的页脚短号兜底 */
+        }
+        var footShort = stripVersionPrefix(el.footVersionText ? el.footVersionText.textContent : "");
+        versionModal.currentVersion = footShort || "1.0.0";
+        return versionModal.currentVersion;
+    }
+
+    /** 页脚小圆点与 title：仅 outdated 显示提示点，其余状态隐藏并恢复默认 title。 */
+    function updateFootVersionHint() {
+        var outdated = versionModal.status === "outdated";
+        if (el.footVersionDot) el.footVersionDot.hidden = !outdated;
+        if (el.footVersion) el.footVersion.title = outdated ? "发现新版本，点击查看" : "版本信息与更新";
+    }
+
+    /** 渲染版本对比卡：5 种状态（state-loading / outdated / latest / preview / error），纯 DOM 构建。 */
+    function renderVersionCompare() {
+        var box = vmEls.compare;
+        if (!box) return;
+        var status = versionModal.status === "idle" ? "loading" : versionModal.status;
+        clearNode(box);
+        box.className = "vm-compare state-" + status;
+
+        if (status === "loading") {
+            box.setAttribute("aria-busy", "true");
+            var skelGrid = vmNode("div", "vm-compare-grid");
+            var leftSkel = vmNode("div", "vm-ver-line");
+            leftSkel.appendChild(vmNode("span", "vm-ver-k", "当前版本"));
+            leftSkel.appendChild(vmNode("span", "vm-skel"));
+            var skelArrow = vmNode("div", "vm-ver-arrow");
+            skelArrow.setAttribute("aria-hidden", "true");
+            skelArrow.appendChild(chainIcon("i-arrow-right"));
+            var rightSkel = vmNode("div", "vm-ver-line");
+            rightSkel.appendChild(vmNode("span", "vm-ver-k", "最新版本"));
+            rightSkel.appendChild(vmNode("span", "vm-skel"));
+            skelGrid.appendChild(leftSkel);
+            skelGrid.appendChild(skelArrow);
+            skelGrid.appendChild(rightSkel);
+            box.appendChild(skelGrid);
+            return;
+        }
+
+        box.removeAttribute("aria-busy");
+        var metaMap = {
+            outdated: {
+                chipCls: "chip is-warn", chipText: "需要更新", chipDot: true,
+                hintCls: "is-warn", hintIcon: "i-alert-circle",
+                hint: "有新版本可用，复制源码或下载压缩包重新部署即可"
+            },
+            latest: {
+                chipCls: "chip is-ok", chipText: "已是最新", chipDot: true,
+                hintCls: "is-ok", hintIcon: "i-check-circle",
+                hint: "已是最新版本，无需操作"
+            },
+            preview: {
+                chipCls: "chip is-info", chipText: "领先上游", chipDot: true,
+                hintCls: "is-info", hintIcon: "i-info",
+                hint: "当前为预览或本地构建，版本号高于线上"
+            },
+            error: {
+                chipCls: "chip is-muted", chipText: "检查失败", chipDot: false,
+                hintCls: "is-muted", hintIcon: "i-alert-circle",
+                hint: "暂时无法获取最新版本"
+            }
+        };
+        var m = metaMap[status] || metaMap.error;
+
+        var grid = vmNode("div", "vm-compare-grid");
+        var curLine = vmNode("div", "vm-ver-line");
+        var curKline = vmNode("div", "vm-ver-kline");
+        curKline.appendChild(vmNode("span", "vm-ver-k", "当前版本"));
+        curKline.appendChild(buildVersionChip(m.chipCls, m.chipText, m.chipDot));
+        curLine.appendChild(curKline);
+        curLine.appendChild(vmNode("span", "vm-ver-v", "v" + (versionModal.currentVersion || "1.0.0")));
+
+        var arrow = vmNode("div", "vm-ver-arrow");
+        arrow.setAttribute("aria-hidden", "true");
+        arrow.appendChild(chainIcon("i-arrow-right"));
+
+        var latestLine = vmNode("div", "vm-ver-line");
+        var latestKline = vmNode("div", "vm-ver-kline");
+        latestKline.appendChild(vmNode("span", "vm-ver-k", "最新版本"));
+        latestLine.appendChild(latestKline);
+        latestLine.appendChild(vmNode("span", "vm-ver-v", status === "error" ? "获取失败" : "v" + versionModal.latestVersion));
+
+        grid.appendChild(curLine);
+        grid.appendChild(arrow);
+        grid.appendChild(latestLine);
+        box.appendChild(grid);
+
+        var hint = vmNode("div", "vm-hint " + m.hintCls);
+        hint.appendChild(chainIcon(m.hintIcon));
+        var hintText = vmNode("span", "", m.hint);
+        if (status === "error") {
+            var retryBtn = vmNode("button", "vm-inline-btn", "重试");
+            retryBtn.type = "button";
+            retryBtn.addEventListener("click", function () {
+                checkUpstreamVersion(true);
+            });
+            hintText.appendChild(retryBtn);
+        }
+        hint.appendChild(hintText);
+        box.appendChild(hint);
+    }
+
+    /**
+     * 检查上游最新版本（仅点击打开弹窗或点「重试」时触发，不在 boot 发起请求）。
+     * @param {boolean} force true 时绕过 5 分钟 TTL 并加 ?_t= 防缓存
+     */
+    async function checkUpstreamVersion(force) {
+        var now = Date.now();
+        if (!force && versionModal.status !== "error" && versionModal.latestVersion
+            && versionModal.checkedAt && now - versionModal.checkedAt < VERSION_CHECK_TTL) {
+            // 5 分钟内已有成功结果：直接复用立即渲染，不发起 GitHub 请求
+            versionModal.status = computeVersionStatus(versionModal.currentVersion || "1.0.0", versionModal.latestVersion);
+            renderVersionCompare();
+            updateFootVersionHint();
+            return;
+        }
+
+        var seq = ++versionModal.reqSeq;
+        versionModal.status = "loading";
+        renderVersionCompare();
+
+        var currentPromise = ensureCurrentVersion();
+        try {
+            var url = force ? WORKER_SRC_URL + "?_t=" + now : WORKER_SRC_URL;
+            var sourceText = await fetchWithAutoMirror(url, "最新版本标识");
+            var latest = parseUpstreamVersion(sourceText);
+            var cur = await currentPromise;
+            // 并发重试时只有最新一次请求允许落状态；关闭弹窗本身不递增 reqSeq，仅写缓存与状态不抢焦点
+            if (seq !== versionModal.reqSeq) return;
+            if (!latest) {
+                versionModal.status = "error";
+            } else {
+                versionModal.latestVersion = latest;
+                versionModal.workerSource = sourceText;
+                versionModal.checkedAt = Date.now();
+                versionModal.status = computeVersionStatus(cur, latest);
+            }
+        } catch (e) {
+            try { await currentPromise; } catch (e2) { /* ensureCurrentVersion 内部已兜底 */ }
+            if (seq !== versionModal.reqSeq) return;
+            versionModal.status = "error";
+        }
+
+        renderVersionCompare();
+        updateFootVersionHint();
+        // 若用户已切到日志视图且日志就绪，同步刷新「最新版本」标记（保持滚动位置）
+        if (versionModal.open && versionModal.view === "changelog" && versionModal.clLoaded) {
+            renderChangelogList(true);
+        }
+    }
+
+    /* ---------- 更新日志拉取、解析与安全渲染 ---------- */
+
+    /**
+     * 解析 CHANGELOG 文本：
+     *   ## [1.0.xxx] - YYYY-MM-DD HH:mm:ss  → 版本条目
+     *   ### ADD / Change / Debug            → 分组（缺分组时条目归入默认 Change 组）
+     *   - 条目正文                          → 列表项
+     */
+    function parseChangelog(text) {
+        var lines = String(text || "").replace(/\r\n?/g, "\n").split("\n");
+        var entries = [];
+        var curEntry = null;
+        var curGroup = null;
+
+        for (var i = 0; i < lines.length; i++) {
+            var line = lines[i];
+            var headMatch = /^##\s+\[([^\]]+)\]\s*(?:-\s*(.*))?\s*$/.exec(line);
+            if (headMatch) {
+                curEntry = {
+                    v: stripVersionPrefix(headMatch[1]),
+                    date: (headMatch[2] || "").trim(),
+                    groups: []
+                };
+                entries.push(curEntry);
+                curGroup = null;
+                continue;
+            }
+            var groupMatch = /^###\s+(.+?)\s*$/.exec(line);
+            if (groupMatch && curEntry) {
+                var meta = changelogGroupMeta(groupMatch[1]);
+                curGroup = { tag: meta.tag, cls: meta.cls, items: [] };
+                curEntry.groups.push(curGroup);
+                continue;
+            }
+            var itemMatch = /^\s*[-*]\s+(\S.*)$/.exec(line);
+            if (itemMatch && curEntry) {
+                if (!curGroup) {
+                    var fallbackMeta = changelogGroupMeta("Change");
+                    curGroup = { tag: fallbackMeta.tag, cls: fallbackMeta.cls, items: [] };
+                    curEntry.groups.push(curGroup);
+                }
+                curGroup.items.push(itemMatch[1].trim());
+            }
+        }
+
+        var cleaned = [];
+        for (var e = 0; e < entries.length; e++) {
+            var entry = entries[e];
+            if (!entry.v) continue;
+            var validGroups = [];
+            for (var g = 0; g < entry.groups.length; g++) {
+                if (entry.groups[g].items.length) validGroups.push(entry.groups[g]);
+            }
+            if (validGroups.length) {
+                entry.groups = validGroups;
+                cleaned.push(entry);
+            }
+        }
+        return cleaned;
+    }
+
+    /**
+     * 白名单内联排版：只把行内代码（反引号包裹）与 **bold** 转为 code / b 节点，其余一律 textContent，零 innerHTML 注入。
+     */
+    function appendChangelogInline(parent, text) {
+        var parts = String(text || "").split(/(\x60[^\x60]+\x60|\*\*[^*]+\*\*)/g);
+        for (var i = 0; i < parts.length; i++) {
+            var part = parts[i];
+            if (!part) continue;
+            if (part.length > 2 && part.charCodeAt(0) === 96 && part.charCodeAt(part.length - 1) === 96) {
+                var code = document.createElement("code");
+                code.textContent = part.slice(1, -1);
+                parent.appendChild(code);
+            } else if (part.length > 4 && part.slice(0, 2) === "**" && part.slice(-2) === "**") {
+                var b = document.createElement("b");
+                b.textContent = part.slice(2, -2);
+                parent.appendChild(b);
+            } else {
+                parent.appendChild(document.createTextNode(part));
+            }
+        }
+    }
+
+    /** 渲染日志图例胶囊的可用态与右侧提示小字。 */
+    function updateChangelogLegend(hasLatest, hasCurrent) {
+        if (vmEls.jumpLatestBtn) vmEls.jumpLatestBtn.disabled = !hasLatest;
+        if (vmEls.jumpCurrentBtn) vmEls.jumpCurrentBtn.disabled = !hasCurrent;
+        if (vmEls.legendNote) vmEls.legendNote.textContent = hasCurrent ? "点击定位" : "当前为未发布构建";
+    }
+
+    function renderChangelogStatus(message, withRetry) {
+        var box = vmEls.clScroll;
+        if (!box) return;
+        clearNode(box);
+        updateChangelogLegend(false, false);
+        var status = vmNode("div", "vm-cl-status");
+        status.appendChild(chainIcon("i-info"));
+        status.appendChild(vmNode("span", "", message));
+        if (withRetry) {
+            var retryBtn = vmNode("button", "vm-inline-btn", "重试");
+            retryBtn.type = "button";
+            retryBtn.addEventListener("click", function () {
+                ensureChangelogLoaded(true);
+            });
+            status.appendChild(retryBtn);
+        }
+        box.appendChild(status);
+    }
+
+    /** 把已缓存的更新日志渲染进时间线，并同步 is-latest / is-current 圆点、双 chip 与定位按钮状态。 */
+    function renderChangelogList(preserveScroll) {
+        var box = vmEls.clScroll;
+        if (!box) return;
+        var savedScrollTop = box.scrollTop;
+        clearNode(box);
+
+        var entries = versionModal.clEntries;
+        var latestV = versionModal.latestVersion || "";
+        var curV = stripVersionPrefix(versionModal.currentVersion);
+        var hasLatest = false;
+        var hasCurrent = false;
+
+        for (var i = 0; i < entries.length; i++) {
+            var entry = entries[i];
+            var isLatest = latestV ? entry.v === latestV : i === 0;
+            var isCurrent = curV ? entry.v === curV : false;
+            if (isLatest) hasLatest = true;
+            if (isCurrent) hasCurrent = true;
+
+            var item = document.createElement("section");
+            item.className = "vm-cl-item" + (isLatest ? " is-latest" : "") + (isCurrent ? " is-current" : "");
+
+            var row = vmNode("div", "vm-cl-row");
+            row.appendChild(vmNode("span", "vm-cl-v", entry.v));
+            if (entry.date) row.appendChild(vmNode("span", "vm-cl-date", entry.date));
+
+            var chips = vmNode("span", "vm-cl-chips");
+            // 最新 == 当前时：CSS 只给橙色圆点（.is-latest 优先于 .is-current），但右上角同时保留两个 chip
+            if (isLatest) chips.appendChild(vmNode("span", "chip is-info", "最新"));
+            if (isCurrent) chips.appendChild(vmNode("span", "chip is-ok", "当前"));
+            row.appendChild(chips);
+            item.appendChild(row);
+
+            for (var g = 0; g < entry.groups.length; g++) {
+                var group = entry.groups[g];
+                var groupWrap = vmNode("div", "vm-cl-group");
+                groupWrap.appendChild(vmNode("span", "vm-cl-tag " + group.cls, group.tag));
+                var ul = vmNode("ul", "vm-cl-list");
+                for (var it = 0; it < group.items.length; it++) {
+                    var li = document.createElement("li");
+                    appendChangelogInline(li, group.items[it]);
+                    ul.appendChild(li);
+                }
+                groupWrap.appendChild(ul);
+                item.appendChild(groupWrap);
+            }
+            box.appendChild(item);
+        }
+
+        updateChangelogLegend(hasLatest, hasCurrent);
+        if (preserveScroll) box.scrollTop = savedScrollTop;
+        else box.scrollTop = 0;
+    }
+
+    /** 只在首次进入日志视图拉取（成功结果本次会话缓存；失败允许点「重试」重新拉取）。 */
+    async function ensureChangelogLoaded(force) {
+        if (versionModal.clLoading) return;
+        if (versionModal.clLoaded && !force) {
+            renderChangelogList(false);
+            return;
+        }
+
+        versionModal.clLoading = true;
+        renderChangelogStatus("正在加载更新日志…", false);
+        try {
+            var text = await fetchWithAutoMirror(CHANGELOG_URL, "更新日志");
+            var entries = HTML_ERROR_PAGE_RE.test(text || "") ? [] : parseChangelog(text);
+            if (!entries.length) throw new Error("更新日志内容为空");
+            versionModal.clEntries = entries;
+            versionModal.clLoaded = true;
+            // 拉取期间弹窗可能被关闭：只更新缓存数据，不强行弹窗；若仍处于日志视图则渲染
+            if (versionModal.open && versionModal.view === "changelog") {
+                renderChangelogList(false);
+            }
+        } catch (e) {
+            versionModal.clLoaded = false;
+            if (versionModal.open && versionModal.view === "changelog") {
+                renderChangelogStatus("更新日志加载失败", true);
+            }
+        } finally {
+            versionModal.clLoading = false;
+        }
+    }
+
+    /** 图例定位：滚动到最新 / 当前版本条目并短暂闪烁高亮。 */
+    function jumpChangelogTo(kind) {
+        var box = vmEls.clScroll;
+        if (!box) return;
+        var selector = kind === "current" ? ".vm-cl-item.is-current" : ".vm-cl-item.is-latest";
+        var target = box.querySelector(selector);
+        if (!target) return;
+
+        var top = target.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop - 6;
+        var nextTop = Math.max(0, top);
+        if (typeof box.scrollTo === "function") {
+            try {
+                box.scrollTo({ top: nextTop, behavior: "smooth" });
+            } catch (e) {
+                box.scrollTop = nextTop;
+            }
+        } else {
+            box.scrollTop = nextTop;
+        }
+
+        window.clearTimeout(versionModal.clFlashTimer);
+        if (versionModal.clFlashEl) versionModal.clFlashEl.classList.remove("is-flash");
+        target.classList.remove("is-flash");
+        void target.offsetWidth;
+        target.classList.add("is-flash");
+        versionModal.clFlashEl = target;
+        versionModal.clFlashTimer = window.setTimeout(function () {
+            target.classList.remove("is-flash");
+            if (versionModal.clFlashEl === target) versionModal.clFlashEl = null;
+        }, 1000);
+    }
+
+    /* ---------- 视图切换与弹窗开关 ---------- */
+
+    function switchVersionView(view, moveFocus) {
+        var toChangelog = view === "changelog";
+        versionModal.view = toChangelog ? "changelog" : "about";
+        if (vmEls.aboutView) vmEls.aboutView.hidden = toChangelog;
+        if (vmEls.clView) vmEls.clView.hidden = !toChangelog;
+        if (vmEls.modal) {
+            vmEls.modal.setAttribute("aria-labelledby", toChangelog
+                ? (vmEls.titleCl ? vmEls.titleCl.id : "version-cl-title")
+                : (vmEls.titleAbout ? vmEls.titleAbout.id : "version-modal-title"));
+            vmEls.modal.scrollTop = 0;
+        }
+
+        if (toChangelog) {
+            // ensureChangelogLoaded 内部会在已缓存成功时直接渲染列表
+            ensureChangelogLoaded(false);
+        }
+        if (moveFocus) {
+            focusElementQuietly(toChangelog ? vmEls.modal : vmEls.openClBtn);
+        }
+    }
+
+    function openVersionModal() {
+        if (versionModal.open || !vmEls.backdrop || !vmEls.modal) return;
+        window.clearTimeout(versionModal.closeTimer);
+        window.clearTimeout(versionModal.copyResetTimer);
+        resetCopyWorkerButton();
+
+        versionModal.lastFocus = document.activeElement && typeof document.activeElement.focus === "function"
+            ? document.activeElement
+            : el.footVersion;
+        versionModal.open = true;
+        switchVersionView("about", false);
+        renderVersionCompare();
+
+        vmEls.backdrop.hidden = false;
+        document.body.classList.add("modal-open");
+        void vmEls.backdrop.offsetWidth;
+        vmEls.backdrop.classList.add("is-open");
+        vmEls.modal.scrollTop = 0;
+
+        // 延时聚焦弹窗容器（preventScroll），避免打开瞬间页面跳动
+        versionModal.focusTimer = window.setTimeout(function () {
+            if (versionModal.open) focusElementQuietly(vmEls.modal);
+        }, 40);
+
+        checkUpstreamVersion(false);
+    }
+
+    function closeVersionModal() {
+        if (!versionModal.open || !vmEls.backdrop) return;
+        versionModal.open = false;
+        window.clearTimeout(versionModal.focusTimer);
+        window.clearTimeout(versionModal.closeTimer);
+        window.clearTimeout(versionModal.clFlashTimer);
+
+        vmEls.backdrop.classList.remove("is-open");
+        versionModal.closeTimer = window.setTimeout(function () {
+            if (!versionModal.open) vmEls.backdrop.hidden = true;
+        }, 180);
+
+        // 若确认弹窗 / 初始化流程弹窗 / 链式弹窗仍在打开，不粗暴移除 body 的 modal-open
+        if (!modalState.resolve && !wfModalState.open && !(state.chain && state.chain.modalOpen)) {
+            document.body.classList.remove("modal-open");
+        }
+
+        var restoreTo = versionModal.lastFocus;
+        versionModal.lastFocus = null;
+        if (!restoreTo || !document.contains(restoreTo)) restoreTo = el.footVersion;
+        focusElementQuietly(restoreTo);
+    }
+
+    function versionModalFocusable() {
+        var view = versionModal.view === "changelog" ? vmEls.clView : vmEls.aboutView;
+        if (!view) return [];
+        var nodes = view.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])');
+        var out = [];
+        for (var i = 0; i < nodes.length; i++) {
+            if (nodes[i].offsetParent !== null) out.push(nodes[i]);
+        }
+        return out;
+    }
+
+    /* ---------- 复制 Worker 源码 ---------- */
+
+    function resetCopyWorkerButton() {
+        if (!vmEls.copyBtn) return;
+        window.clearTimeout(versionModal.copyResetTimer);
+        vmEls.copyBtn.classList.remove("is-done");
+        vmEls.copyBtn.classList.remove("is-copied");
+        if (vmEls.copyUse) vmEls.copyUse.setAttribute("href", "#i-code");
+        var title = vmEls.copyBtn.querySelector(".vm-deploy-tx b");
+        if (title) title.textContent = "复制 Worker 源码";
+    }
+
+    function isInvalidWorkerSource(text) {
+        return typeof text !== "string" || !text.trim() || HTML_ERROR_PAGE_RE.test(text);
+    }
+
+    async function copyLatestWorkerSource() {
+        var btn = vmEls.copyBtn;
+        if (!btn || btn.disabled) return;
+
+        window.clearTimeout(versionModal.copyResetTimer);
+        resetCopyWorkerButton();
+        btn.disabled = true;
+        btn.setAttribute("aria-busy", "true");
+
+        try {
+            // 优先复用版本检查时缓存的上游 _worker.js 原文；没有则现场多镜像抢占拉取
+            var text = versionModal.workerSource;
+            if (isInvalidWorkerSource(text)) {
+                text = await fetchWithAutoMirror(WORKER_SRC_URL + "?_t=" + Date.now(), "最新 Worker 源码");
+            }
+            if (isInvalidWorkerSource(text)) {
+                resetCopyWorkerButton();
+                toast("获取最新源码失败，请稍后重试", "err");
+                return;
+            }
+            versionModal.workerSource = text;
+
+            var ok = await copyText(text);
+            if (!ok) {
+                resetCopyWorkerButton();
+                toast("复制失败，请重试", "err");
+                return;
+            }
+
+            btn.classList.add("is-done");
+            btn.classList.add("is-copied");
+            if (vmEls.copyUse) vmEls.copyUse.setAttribute("href", "#i-check");
+            var title = btn.querySelector(".vm-deploy-tx b");
+            if (title) title.textContent = "已复制最新源码";
+            toast("已复制最新 Worker 源码", "ok");
+            versionModal.copyResetTimer = window.setTimeout(resetCopyWorkerButton, 1800);
+        } catch (e) {
+            resetCopyWorkerButton();
+            toast("获取最新源码失败，请稍后重试", "err");
+        } finally {
+            btn.disabled = false;
+            btn.removeAttribute("aria-busy");
+        }
+    }
+
+    /* ---------- 下载 Pages.zip ---------- */
+
+    /** 由 RAW_MIRROR_DOMAINS 复用镜像站域名：把 /raw.githubusercontent.com 前缀换成 /github.com 指向仓库归档。 */
+    function buildPagesZipMirrorUrl(index) {
+        var rawMirror = RAW_MIRROR_DOMAINS[index] || "";
+        return rawMirror.replace("/raw.githubusercontent.com", "/github.com") + PAGES_ZIP_REPO_PATH;
+    }
+
+    async function downloadLatestPagesZip() {
+        var btn = vmEls.zipBtn;
+        if (!btn || btn.disabled) return;
+
+        var title = btn.querySelector(".vm-deploy-tx b");
+        var controllers = [];
+        for (var i = 0; i < RAW_MIRROR_DOMAINS.length; i++) controllers.push(new AbortController());
+        var hasWinner = false;
+
+        btn.disabled = true;
+        btn.setAttribute("aria-busy", "true");
+        if (title) title.textContent = "正在准备 Pages.zip…";
+        toast("正在准备 Pages.zip…", "info");
+
+        try {
+            var requests = RAW_MIRROR_DOMAINS.map(function (_rawMirror, index) {
+                return (async function () {
+                    var response = await fetchMirrorCandidate(
+                        { url: buildPagesZipMirrorUrl(index) },
+                        controllers[index].signal
+                    );
+                    if (!response || !response.ok) throw new Error("HTTP " + (response ? response.status : 0));
+                    var blob = await response.blob();
+                    if (!blob || !blob.size) throw new Error("响应内容为空");
+                    // 校验 zip 魔数 PK（0x50 0x4b），拦截返回 200 的 HTML 错误页
+                    var head = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
+                    if (head.length < 2 || head[0] !== 0x50 || head[1] !== 0x4b) {
+                        throw new Error("响应内容不是 zip 压缩包");
+                    }
+                    return { blob: blob, index: index };
+                })();
+            });
+
+            var winner = null;
+            try {
+                winner = await Promise.any(requests);
+            } catch (allFailed) {
+                // 全部镜像失败：回退新窗口打开 GitHub 原始归档地址
+                var opened = null;
+                try {
+                    opened = window.open(PAGES_ZIP_URL, "_blank");
+                    if (opened) {
+                        try { opened.opener = null; } catch (e) { /* 跨域忽略 */ }
+                    }
+                } catch (openErr) {
+                    opened = null;
+                }
+                if (opened === null) {
+                    toast("浏览器拦截了新窗口，请允许弹窗后重试", "err");
+                } else {
+                    toast("镜像下载失败，已打开 GitHub 原始下载链接", "info");
+                }
+                return;
+            }
+
+            hasWinner = true;
+            for (var c = 0; c < controllers.length; c++) {
+                if (c !== winner.index) {
+                    try { controllers[c].abort(); } catch (e) { /* 忽略 */ }
+                }
+            }
+
+            var fileName = versionModal.latestVersion
+                ? "Pages v" + versionModal.latestVersion + ".zip"
+                : "Pages.zip";
+            var blobUrl = URL.createObjectURL(winner.blob);
+            var link = document.createElement("a");
+            link.href = blobUrl;
+            link.download = fileName;
+            link.style.display = "none";
+            document.body.appendChild(link);
+            link.click();
+            window.setTimeout(function () {
+                if (link.parentNode) link.parentNode.removeChild(link);
+                URL.revokeObjectURL(blobUrl);
+            }, 1000);
+            toast("已开始下载 " + fileName, "ok");
+        } catch (e) {
+            toast("Pages.zip 下载准备失败，请稍后重试", "err");
+        } finally {
+            if (!hasWinner) {
+                for (var a = 0; a < controllers.length; a++) {
+                    try { controllers[a].abort(); } catch (e2) { /* 忽略 */ }
+                }
+            }
+            btn.disabled = false;
+            btn.removeAttribute("aria-busy");
+            if (title) title.textContent = "下载 Pages.zip 压缩包";
+        }
+    }
+
+    /* ---------- 事件绑定（只绑定，不在 bind/boot 发起任何上游请求） ---------- */
+
+    function bindVersionModal() {
+        cacheVersionModalEls();
+        if (!el.footVersion || !vmEls.backdrop || !vmEls.modal) return;
+
+        el.footVersion.addEventListener("click", openVersionModal);
+
+        var closeBtns = vmEls.modal.querySelectorAll("[data-vm-close]");
+        for (var i = 0; i < closeBtns.length; i++) {
+            closeBtns[i].addEventListener("click", closeVersionModal);
+        }
+        vmEls.backdrop.addEventListener("mousedown", function (ev) {
+            // 仅遮罩本身阻止默认焦点转移，避免 mousedown 默认行为把刚归还的焦点覆盖回 body
+            if (ev.target === vmEls.backdrop) {
+                ev.preventDefault();
+                closeVersionModal();
+            }
+        });
+
+        document.addEventListener("keydown", function (ev) {
+            // 只处理版本弹窗自身，不干扰 modalState / wfModalState / state.chain.modalOpen 的处理器
+            if (!versionModal.open) return;
+            if (ev.key === "Escape") {
+                ev.preventDefault();
+                closeVersionModal();
+                return;
+            }
+            if (ev.key !== "Tab") return;
+            var list = versionModalFocusable();
+            if (!list.length) {
+                ev.preventDefault();
+                focusElementQuietly(vmEls.modal);
+                return;
+            }
+            var first = list[0];
+            var last = list[list.length - 1];
+            var active = document.activeElement;
+            if (ev.shiftKey) {
+                if (active === first || list.indexOf(active) === -1) {
+                    ev.preventDefault();
+                    last.focus();
+                }
+            } else if (active === last || list.indexOf(active) === -1) {
+                ev.preventDefault();
+                first.focus();
+            }
+        });
+
+        if (vmEls.copyBtn) vmEls.copyBtn.addEventListener("click", copyLatestWorkerSource);
+        if (vmEls.zipBtn) vmEls.zipBtn.addEventListener("click", downloadLatestPagesZip);
+        if (vmEls.openClBtn) {
+            vmEls.openClBtn.addEventListener("click", function () {
+                switchVersionView("changelog", true);
+            });
+        }
+        if (vmEls.backAboutBtn) {
+            vmEls.backAboutBtn.addEventListener("click", function () {
+                switchVersionView("about", true);
+            });
+        }
+        if (vmEls.jumpLatestBtn) {
+            vmEls.jumpLatestBtn.addEventListener("click", function () { jumpChangelogTo("latest"); });
+        }
+        if (vmEls.jumpCurrentBtn) {
+            vmEls.jumpCurrentBtn.addEventListener("click", function () { jumpChangelogTo("current"); });
+        }
+    }
+
     function bind() {
         bindModal();
         bindWorkflowModal();
         bindChain();
+        bindVersionModal();
 
         el.btnInit.addEventListener("click", runSafely(onInit));
         el.btnResetSub.addEventListener("click", runSafely(resetSub));
@@ -4592,10 +5430,7 @@
             return (async function () {
                 try {
                     console.log("[请求RAW] 进度: 发起" + candidate.label + "请求 URL=" + candidate.url);
-                    var response = await fetch(candidate.url, {
-                        signal: controllers[index].signal,
-                        credentials: "same-origin"
-                    });
+                    var response = await fetchMirrorCandidate(candidate, controllers[index].signal);
                     if (!response.ok) throw new Error("HTTP " + response.status);
                     var text = await response.text();
                     return { url: candidate.url, label: candidate.label, index: index, text: text };
@@ -4623,6 +5458,11 @@
                 ? desc + "拉取失败，已尝试原始链接和全部" + mirrorCount + "个备用镜像"
                 : desc + "拉取失败，原始链接不可用");
         }
+    }
+
+    /** 候选源请求原语：raw 多镜像拉取与 Pages.zip 归档镜像并发共用（带 signal 支持取消其余候选）。 */
+    function fetchMirrorCandidate(candidate, signal) {
+        return fetch(candidate.url, { signal: signal, credentials: "same-origin" });
     }
 
     function safeDecodeText(value) {
