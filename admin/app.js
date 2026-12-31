@@ -53,6 +53,11 @@
             removed: [],        // 已删除待撤回的节点：[{node, index, status, restoring}]，仅存当前页面内存（刷新即消失）
             confirmDeleteId: "",   // 已进入「确定」二次确认态的节点 id
             confirmDeleteTimer: 0, // 二次确认自动复位定时器
+            removeFailedConfirm: false, // 「失效移除」是否处于「确定移除」二次确认态
+            removeFailedTimer: 0,       // 失效移除确认态自动复位定时器
+            removeFailedIds: [],        // 进入确认态时的不可用节点 id 列表，集合变化即退出确认态
+            removeFailedBusy: false,    // 失效移除（复测 + 批量删除）进行中
+            removeFailedPhase: "",      // 失效移除阶段："" | "testing"（复测）| "deleting"（删除）
             modalOpen: false,
             mode: "custom",
             checkPassed: false,
@@ -1087,20 +1092,22 @@
         {
             key: "outside",
             title: "墙外测试",
-            tipHl: "墙外站点",
+            tipHl: "墙外AI站点",
             urls: [
-                "https://help.x.com/cdn-cgi/trace",
+                "https://grok.com/cdn-cgi/trace",
                 "https://chatgpt.com/cdn-cgi/trace",
-                "https://twitter.com/cdn-cgi/trace"
+                "https://mistral.ai/cdn-cgi/trace",
+                "https://x.ai/cdn-cgi/trace"
             ]
         }
     ];
 
-    /* 每张卡独立维护脱敏偏好与本轮测试状态（不写 localStorage，每次进页面默认脱敏） */
+    /* 每张卡独立维护脱敏偏好与本轮测试状态（不写 localStorage，每次进页面默认脱敏）；
+     * animToken / animRaf 是该卡 IP 切换动效的句柄：token 变更即代表旧动画作废。 */
     var netState = {
-        cn: { masked: true, data: null, status: "loading", round: 0, controllers: [] },
-        overseas: { masked: true, data: null, status: "loading", round: 0, controllers: [] },
-        outside: { masked: true, data: null, status: "loading", round: 0, controllers: [] }
+        cn: { masked: true, data: null, status: "loading", round: 0, controllers: [], animToken: 0, animRaf: 0 },
+        overseas: { masked: true, data: null, status: "loading", round: 0, controllers: [], animToken: 0, animRaf: 0 },
+        outside: { masked: true, data: null, status: "loading", round: 0, controllers: [], animToken: 0, animRaf: 0 }
     };
 
     var NET_UI = {
@@ -1156,12 +1163,273 @@
         }
     }
 
+    /* ---------------------- IP 脱敏（按位等长）与切换动效 ---------------------- */
+
+    /** 把被遮蔽片段按字符 1:1 换成星号（原位数不变，空串仍为空串）。 */
+    function maskStarsFor(seg) {
+        var s = String(seg === null || seg === undefined ? "" : seg);
+        var out = "";
+        for (var i = 0; i < s.length; i++) {
+            out += "*";
+        }
+        return out;
+    }
+
+    /**
+     * IPv4 脱敏：首段明文，其余每段按实际位数打星。
+     * 例：104.28.198.174 → first="104"、rest=".**.***.***"（拼接后仍是 14 字符）。
+     */
+    function maskIpv4ForDisplay(ip) {
+        var parts = String(ip === null || ip === undefined ? "" : ip).split(".");
+        var first = parts.length ? parts[0] : "";
+        var rest = "";
+        for (var i = 1; i < parts.length; i++) {
+            rest += "." + maskStarsFor(parts[i]);
+        }
+        return { first: first, rest: rest };
+    }
+
+    /**
+     * IPv6 脱敏：首段明文，其余每组按实际位数打星；空组（:: 压缩段）保持为空。
+     * 例：2408:8207:1a2b::1 → first="2408"、rest=":****:****::*"。
+     */
+    function maskIpv6ForDisplay(ip) {
+        var parts = String(ip === null || ip === undefined ? "" : ip).split(":");
+        var first = parts.length ? parts[0] : "";
+        var rest = "";
+        for (var i = 1; i < parts.length; i++) {
+            rest += ":" + maskStarsFor(parts[i]);
+        }
+        return { first: first, rest: rest };
+    }
+
+    /**
+     * 脱敏显示统一入口：返回 { first, rest }，拼接后与明文等长。
+     * 兜底：含冒号走 IPv6，含点走 IPv4（段数异常时同样只保留首段、其余按位打星），
+     * 首段为空（如 ::1）时首段保持为空其余照常打星，绝不回落成完整明文；
+     * 既无点也无冒号的异常值整串打星。
+     */
+    function maskIpForDisplay(ip) {
+        var s = String(ip === null || ip === undefined ? "" : ip);
+        if (!s) return { first: "", rest: "" };
+        if (s.indexOf(":") !== -1) return maskIpv6ForDisplay(s);
+        if (s.indexOf(".") !== -1) return maskIpv4ForDisplay(s);
+        return { first: "", rest: maskStarsFor(s) };
+    }
+
+    /**
+     * 取 IP 的首段明文（第一个 "." / ":" 之前的部分）。
+     * 首段在明文态与脱敏态下都是明文、从未被遮蔽，因此它不参与切换动效（动画全程静止）。
+     * 没有任何分隔符时返回 ""（整串都属于变化部分）。
+     * 例：104.28.198.174 → "104"；2408:8207:1a2b::1 → "2408"；::1 → ""；abc → ""。
+     */
+    function netIpPrefixFor(ip) {
+        var s = String(ip === null || ip === undefined ? "" : ip);
+        var dot = s.indexOf(".");
+        var colon = s.indexOf(":");
+        var cut = -1;
+        if (dot !== -1 && colon !== -1) cut = Math.min(dot, colon);
+        else if (dot !== -1) cut = dot;
+        else if (colon !== -1) cut = colon;
+        if (cut < 0) return "";
+        return s.slice(0, cut);
+    }
+
+    /** 该卡当前状态下的 IP 展示文本：明文 = 完整 IP；脱敏 = 首段明文 + 按位星号。 */
+    function netIpDisplayFor(key) {
+        var st = netState[key];
+        if (!st || !st.data || !st.data.ip) return null;
+        var ip = String(st.data.ip);
+        if (!st.masked) return { first: ip, rest: "" };
+        return maskIpForDisplay(ip);
+    }
+
+    /* 切换动效：逐字符乱序收敛（思路同 demo/edt前端.html 的 UUID snippet reveal
+     * —— sin 哈希取随机字符 + requestAnimationFrame + easeOutCubic 逐位锁定）。
+     * 重入约束：每张卡独立维护 animToken / animRaf；再次切换、或 renderNetCard 因
+     * loading / error / 新数据重渲染时都先 cancelNetIpAnim 作废旧 token，过期帧直接丢弃。 */
+
+    var NET_SCRAMBLE_CHARSET = "01<>/\\{}[]=+-_*#@$%&ABCDEFGHJKLMNPQRSTUVWXYZ";
+    var NET_IP_ANIM_MS = 520;
+    /* 单次动效的最大帧数：正常 60Hz 下约 30 帧即可跑完，超限说明环境桩异常（如同步 rAF），直接收尾 */
+    var NET_IP_ANIM_MAX_FRAMES = 240;
+
+    /** 第 seed 位在进度 progress 处的乱序字符（确定性伪随机，同输入必得同输出）。 */
+    function netScrambleChar(seed, progress) {
+        var v = Math.abs(Math.sin((seed + 1) * 12.9898 + progress * 78.233)) * 43758.5453;
+        return NET_SCRAMBLE_CHARSET.charAt(Math.floor(v) % NET_SCRAMBLE_CHARSET.length);
+    }
+
+    /**
+     * 生成进度 progress(0~1) 的乱序帧：与目标等长，"." / ":" 分隔符全帧不变，
+     * 其余位置先乱序、随进度逐位锁定；progress >= 1 时严格等于目标串。
+     */
+    function buildNetScrambleFrame(target, progress) {
+        var safe = String(target === null || target === undefined ? "" : target);
+        if (!safe) return "";
+        var p = Number(progress);
+        if (!(p > 0)) p = 0;
+        if (p > 1) p = 1;
+        var n = safe.length;
+        var revealEdge = Math.floor(n * p);
+        var scrambleZone = Math.max(1, Math.floor((1 - p) * 8));
+        var out = "";
+        for (var i = 0; i < n; i++) {
+            var ch = safe.charAt(i);
+            if (ch === "." || ch === ":") {
+                out += ch;    /* 分隔符永不变形，保证 IP 结构可读 */
+                continue;
+            }
+            if (i < revealEdge - scrambleZone) {
+                out += ch;
+            } else if (i <= revealEdge + scrambleZone) {
+                out += (p > 0.98 ? ch : netScrambleChar(i, p));
+            } else {
+                out += netScrambleChar(i + 17, p);
+            }
+        }
+        return out;
+    }
+
+    /** 毫秒时钟：优先 window.performance.now，缺失时退化到 Date。 */
+    function netNowMs() {
+        try {
+            if (window.performance && typeof window.performance.now === "function") {
+                return window.performance.now();
+            }
+        } catch (e) {
+            /* 忽略：退化到 Date */
+        }
+        return new Date().getTime();
+    }
+
+    /** 是否命中系统「减少动效」偏好（不支持 matchMedia 的环境视为否）。 */
+    function netPrefersReducedMotion() {
+        try {
+            if (typeof window.matchMedia === "function") {
+                var mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+                return !!(mq && mq.matches);
+            }
+        } catch (e) {
+            /* 忽略：按无偏好处理 */
+        }
+        return false;
+    }
+
+    /** 取消该卡正在进行的 IP 切换动效并作废旧 token（可重复调用）。 */
+    function cancelNetIpAnim(key) {
+        var st = netState[key];
+        if (!st) return;
+        st.animToken = (st.animToken || 0) + 1;
+        if (st.animRaf) {
+            var raf = st.animRaf;
+            st.animRaf = 0;
+            if (typeof window.cancelAnimationFrame === "function") {
+                try {
+                    window.cancelAnimationFrame(raf);
+                } catch (e) {
+                    /* 桩不支持时忽略，token 已作废 */
+                }
+            }
+        }
+    }
+
+    /**
+     * 播放该卡 IP 尾段的乱序收敛动效（仅用户切换脱敏/明文时调用）。
+     * 首段 prefix 两种状态下都是明文、不参与乱序：动画全程 ipFirst 恒等于 prefix，
+     * 只有 tail = targetFirst 去掉首段后的尾部 + targetRest 逐位乱序收敛。
+     * @param {string} key 卡片 key
+     * @param {string} prefix 首段明文（取自完整 IP 的 netIpPrefixFor，缺失则按该卡完整 IP 兜底推导）
+     * @param {string} targetFirst 终态写入 ipFirst 的文本（明文态即完整 IP）
+     * @param {string} targetRest 终态写入 ipMask 的文本（脱敏态即按位星号串）
+     * @returns {boolean} true = 动效已接管 ipFirst / ipMask 的文本写入；false = 由调用方写终态。
+     */
+    function startNetIpAnim(key, prefix, targetFirst, targetRest) {
+        var st = netState[key];
+        var u = NET_UI[key];
+        if (!st || !u) return false;
+        var headText = String(targetFirst === null || targetFirst === undefined ? "" : targetFirst);
+        var tailText = String(targetRest === null || targetRest === undefined ? "" : targetRest);
+        var target = headText + tailText;
+        if (!target) return false;
+        /* 首段必须取自完整 IP；调用方未传时（null/undefined）按该卡当前完整 IP 兜底 */
+        var stillPrefix = (prefix === null || prefix === undefined)
+            ? netIpPrefixFor(st.data ? st.data.ip : "")
+            : String(prefix);
+        var splitAt = Math.min(stillPrefix.length, headText.length);
+        stillPrefix = headText.slice(0, splitAt);   /* 与目标首段严格同源，避免越界错位 */
+        var tail = headText.slice(splitAt) + tailText;   /* 被乱序的尾段目标（如 ".28.198.174" / ".**.***.***"） */
+        if (!tail) return false;
+        /* 无 requestAnimationFrame（老浏览器 / vm 测试桩）或用户要求减少动效：交回直接写终态 */
+        if (typeof window.requestAnimationFrame !== "function") return false;
+        if (netPrefersReducedMotion()) return false;
+
+        cancelNetIpAnim(key);
+        var token = st.animToken;
+        var startAt = null;
+        var frames = 0;
+        var done = false;
+
+        function paintTail(text) {
+            /* 首段全程静止：它在明/密两态都是明文，不参与乱序 */
+            if (u.ipFirst) u.ipFirst.textContent = stillPrefix;
+            if (u.ipMask) u.ipMask.textContent = text;
+        }
+
+        function finish() {
+            done = true;
+            st.animRaf = 0;
+            /* 终态严格写回目标明文/掩码（含 *）：明文态整串进 ipFirst、ipMask 置空 */
+            if (u.ipFirst) u.ipFirst.textContent = headText;
+            if (u.ipMask) u.ipMask.textContent = tailText;
+        }
+
+        function onFrame(stamp) {
+            if (done || token !== st.animToken) return;   /* 过期帧直接丢弃，避免覆盖新状态 */
+            frames += 1;
+            if (frames > NET_IP_ANIM_MAX_FRAMES) {
+                finish();
+                return;
+            }
+            var now = (typeof stamp === "number" && isFinite(stamp)) ? stamp : netNowMs();
+            if (startAt === null) startAt = now;
+            var p = (now - startAt) / NET_IP_ANIM_MS;
+            if (!(p > 0)) p = 0;
+            if (p >= 1) {
+                finish();
+                return;
+            }
+            paintTail(buildNetScrambleFrame(tail, 1 - Math.pow(1 - p, 3)));
+            var nextId = window.requestAnimationFrame(onFrame);
+            /* 同步 rAF 桩会在本行之前跑完整个动效（finish 已把句柄清零），此处不得回写非零值 */
+            if (!done && token === st.animToken) st.animRaf = nextId;
+        }
+
+        paintTail(buildNetScrambleFrame(tail, 0));   /* 首帧即乱序尾段，首段仍静止，避免先闪终态 */
+        var rafId = window.requestAnimationFrame(onFrame);
+        if (!done && token === st.animToken) st.animRaf = rafId;
+        return true;
+    }
+
+    /** 用户切换脱敏/明文：先切状态并写终态，再播放尾段乱序收敛动效（动效不可用时终态即结果）。 */
+    function toggleNetMask(key) {
+        var st = netState[key];
+        if (!st || st.status !== "success" || !st.data || !st.data.ip) return;
+        st.masked = !st.masked;
+        renderNetCard(key);
+        var shown = netIpDisplayFor(key);
+        if (shown) startNetIpAnim(key, netIpPrefixFor(st.data.ip), shown.first, shown.rest);
+    }
+
     /** 按当前状态渲染单张网络卡（只写 textContent / className / hidden / style / 属性，不写 innerHTML）。 */
     function renderNetCard(key) {
         var meta = netMetaByKey(key);
         var st = netState[key];
         var u = NET_UI[key];
         if (!st || !u) return;
+
+        /* 任何重渲染（loading / error / 新一轮测试结果）都先作废该卡进行中的 IP 切换动效 */
+        cancelNetIpAnim(key);
 
         var isLoading = st.status === "loading";
         var isError = st.status === "error" || (!isLoading && !(st.data && st.data.ip));
@@ -1212,21 +1480,9 @@
         var colo = String(data.colo || "") || "---";
         var masked = !!st.masked;
         var isV6 = ip.indexOf(":") !== -1;
-        var first = ip;
-        var rest = "";
-
-        if (masked) {
-            if (isV6) {
-                first = ip.split(":")[0] || ip;
-                rest = ":****:****:****";
-            } else {
-                var parts = ip.split(".");
-                if (parts.length === 4) {
-                    first = parts[0];
-                    rest = ".***.***.***";
-                }
-            }
-        }
+        var shown = netIpDisplayFor(key);
+        var first = shown ? shown.first : ip;
+        var rest = shown ? shown.rest : "";
 
         setClass(u.card, "stat stat-net");
         if (u.card) u.card.setAttribute("title", "最快响应源：" + (data.src || loc) + " · 点击卡片切换脱敏");
@@ -1421,10 +1677,11 @@
         if (!u || !u.card || !u.ipBtn || !u.eye) return;
 
         u.card.addEventListener("click", function (ev) {
-            if (ev && ev.target === u.ipBtn) return;
+            /* 点复制按钮本体或其内部文本 span 都算「复制」：不得同时切换脱敏；
+             * 桩环境可能没有 contains，保留存在性判断。 */
+            if (ev && (ev.target === u.ipBtn || (u.ipBtn.contains && u.ipBtn.contains(ev.target)))) return;
             if (st.status !== "success") return;
-            st.masked = !st.masked;
-            renderNetCard(key);
+            toggleNetMask(key);
         });
 
         u.card.addEventListener("keydown", function (ev) {
@@ -1432,15 +1689,13 @@
             if (ev.key !== "Enter" && ev.key !== " " && ev.keyCode !== 13 && ev.keyCode !== 32) return;
             if (typeof ev.preventDefault === "function") ev.preventDefault();
             if (st.status !== "success") return;
-            st.masked = !st.masked;
-            renderNetCard(key);
+            toggleNetMask(key);
         });
 
         u.eye.addEventListener("click", function (ev) {
             if (ev && typeof ev.stopPropagation === "function") ev.stopPropagation();
             if (st.status !== "success") return;
-            st.masked = !st.masked;
-            renderNetCard(key);
+            toggleNetMask(key);
         });
 
         u.ipBtn.addEventListener("click", function (ev) {
@@ -3277,7 +3532,7 @@
     ];
 
     /* 与后端一致：mihomo 保留名 / WARP 节点名形态 / VPN Gate 节点名形态 */
-    var CHAIN_RESERVED_NAMES = ["🚀 节点选择", "⚡ 自动选择", "🏠 落地选择", "DIRECT", "REJECT", "GLOBAL", "PASS"];
+    var CHAIN_RESERVED_NAMES = ["🚀 节点选择", "⚡ 自动选择", "🤖 AI智能体", "🏠 落地选择", "DIRECT", "REJECT", "GLOBAL", "PASS"];
     var CHAIN_WARP_LABELS = ["AmneziaWG", "MASQUE_H2", "MASQUE_H3"];
     var CHAIN_WARP_NAME_RE = /^(?:AmneziaWG|MASQUE_H2|MASQUE_H3)(?:-\d+)+$/;
     var CHAIN_VPNGATE_NAME_RE = /-(?:住宅|机房)-\d+$/;
@@ -3328,6 +3583,12 @@
             srLive: $("chain-sr-live"),
             btnAdd: $("btn-chain-add"),
             btnTestAll: $("btn-chain-test-all"),
+            btnRemoveFailed: $("btn-chain-remove-failed"),
+            btnRemoveFailedText: $("btn-chain-remove-failed-text"),
+            btnRemoveFailedUse: (function () {
+                var b = $("btn-chain-remove-failed");
+                return b && typeof b.querySelector === "function" ? b.querySelector("use") : null;
+            })(),
             modalBackdrop: $("chain-modal-backdrop"),
             modal: $("chain-modal"),
             modalClose: $("chain-modal-close"),
@@ -3719,9 +3980,11 @@
             var index = chainIndexOfNodeId(node.id);
             refs.root.setAttribute("aria-label", chainCardAria(node, index));
         }
+        chainUpdateRemoveFailedBtn();
     }
 
     function updateChainSummary(extra) {
+        chainUpdateRemoveFailedBtn();
         if (!chainEl.summary) return;
         var nodes = state.chain.nodes;
         var total = nodes.length;
@@ -4252,7 +4515,7 @@
     /** 是否允许对某节点起拖（测试中 / 全部测试 / 保存顺序中一律禁止）。 */
     function chainCanStartSort(node) {
         if (!state.chain.enabled) return false;
-        if (state.chain.testingAll || state.chain.reordering) return false;
+        if (state.chain.testingAll || state.chain.reordering || state.chain.removeFailedBusy) return false;
         if (node && node.id) {
             var st = state.chain.statuses[node.id];
             if (st && st.state === "testing") return false;
@@ -4600,6 +4863,10 @@
         if (!d) {
             if (chainPress && (ev.key === "Escape" || ev.keyCode === 27)) chainCancelPress();
             else if (state.chain.confirmDeleteId && (ev.key === "Escape" || ev.keyCode === 27)) chainClearDeleteConfirm();
+            else if (state.chain.removeFailedConfirm && (ev.key === "Escape" || ev.keyCode === 27)) {
+                chainCancelRemoveFailedConfirm();
+                chainUpdateRemoveFailedBtn();
+            }
             return;
         }
         if (d.mode === "keyboard") {
@@ -4950,13 +5217,16 @@
      * 并发打同一节点，导致后返回的结果覆盖先返回的状态与缓存。
      * @param {object} node 链式节点
      * @param {boolean} notify 是否弹 toast
+     * @param {{maxAttempts?: number, allowBusy?: boolean}} [opts] maxAttempts 缺省 3 次；allowBusy 供失效移除复测内部调用
      * @returns {Promise<boolean>} 是否可用
      */
-    function testChainNode(node, notify) {
+    function testChainNode(node, notify, opts) {
         if (!node || !node.id) return Promise.resolve(false);
+        var options = opts || {};
+        if (state.chain.removeFailedBusy && !options.allowBusy) return Promise.resolve(false);
         var running = state.chain.inflight[node.id];
         if (running) return running;
-        var task = runChainNodeTest(node, notify);
+        var task = runChainNodeTest(node, notify, options.maxAttempts);
         var cleanup = function () {
             if (state.chain.inflight[node.id] === task) delete state.chain.inflight[node.id];
         };
@@ -4966,23 +5236,26 @@
     }
 
     /**
-     * 对单个已保存节点做可用性测试：失败最多尝试 CHAIN_TEST_MAX_ATTEMPTS（3）次，
-     * 任一次成功即判可用，三次都失败才写入 fail（错误取最后一次失败原因）。
+     * 对单个已保存节点做可用性测试：失败最多尝试 maxAttempts（缺省 CHAIN_TEST_MAX_ATTEMPTS=3）次，
+     * 任一次成功即判可用，全部失败才写入 fail（错误取最后一次失败原因）。
      * 结果（ok / fail）写入 5 分钟 localStorage 缓存；notify=true 时弹 toast。
      * @param {object} node 链式节点
      * @param {boolean} notify 是否弹 toast
+     * @param {number} [maxAttempts] 最大尝试次数（失效移除复测传 1）
      * @returns {Promise<boolean>} 是否可用
      */
-    async function runChainNodeTest(node, notify) {
+    async function runChainNodeTest(node, notify, maxAttempts) {
         if (!node || !state.chain.enabled) return false;
+        var parsedAttempts = Number(maxAttempts);
+        var limit = isFinite(parsedAttempts) && parsedAttempts >= 1 ? Math.floor(parsedAttempts) : CHAIN_TEST_MAX_ATTEMPTS;
         var attempt = 1;
         var last = null;
         var ok = false;
         state.chain.statuses[node.id] = {
-            state: "testing", ms: 0, error: "", attempt: attempt, maxAttempts: CHAIN_TEST_MAX_ATTEMPTS
+            state: "testing", ms: 0, error: "", attempt: attempt, maxAttempts: limit
         };
         updateChainItem(node);
-        while (attempt <= CHAIN_TEST_MAX_ATTEMPTS) {
+        while (attempt <= limit) {
             var outcome = await chainCheckOnce(node);
             last = outcome;
             if (outcome.ok) {
@@ -4990,12 +5263,12 @@
                 break;
             }
             if (!outcome.retry) break;
-            if (attempt >= CHAIN_TEST_MAX_ATTEMPTS) break;
+            if (attempt >= limit) break;
             if (!findChainNodeById(node.id)) return false;
             attempt += 1;
             /* 测试中状态带上重试次数，让用户感知正在重试（不写入缓存） */
             state.chain.statuses[node.id] = {
-                state: "testing", ms: 0, error: "", attempt: attempt, maxAttempts: CHAIN_TEST_MAX_ATTEMPTS
+                state: "testing", ms: 0, error: "", attempt: attempt, maxAttempts: limit
             };
             updateChainItem(node);
             await chainRetryDelay(CHAIN_TEST_RETRY_DELAY);
@@ -5067,12 +5340,232 @@
             toast("正在测试中，请稍候", "info");
             return;
         }
+        if (state.chain.removeFailedBusy) {
+            toast("正在移除不可用节点，请稍候", "info");
+            return;
+        }
         var nodes = state.chain.nodes.slice();
         if (!nodes.length) {
             toast("还没有可测试的链式节点", "info");
             return;
         }
         await runChainTestBatch(nodes, { auto: false });
+    }
+
+    /* ---------- 失效移除：批量删除全部「不可用」节点（保留撤回灰卡） ---------- */
+
+    /** 当前状态为「不可用」（fail）的节点列表（按当前顺序）。 */
+    function chainFailedNodes() {
+        var out = [];
+        var nodes = Array.isArray(state.chain.nodes) ? state.chain.nodes : [];
+        for (var i = 0; i < nodes.length; i += 1) {
+            var node = nodes[i];
+            if (!node || !node.id) continue;
+            var st = state.chain.statuses[node.id];
+            if (st && st.state === "fail") out.push(node);
+        }
+        return out;
+    }
+
+    /** 取消「失效移除」二次确认态并清除自动复位定时器。 */
+    function chainCancelRemoveFailedConfirm() {
+        if (state.chain.removeFailedTimer) {
+            try { window.clearTimeout(state.chain.removeFailedTimer); } catch (e) { /* 忽略 */ }
+            state.chain.removeFailedTimer = 0;
+        }
+        state.chain.removeFailedConfirm = false;
+        state.chain.removeFailedIds = [];
+    }
+
+    /**
+     * 刷新「失效移除」按钮：仅存在「不可用」节点时可点并高亮，否则置灰禁用。
+     * 确认态期间不可用节点集合发生变化（测试结果刷新等）时自动退出确认态。
+     */
+    function chainUpdateRemoveFailedBtn() {
+        var btn = chainEl.btnRemoveFailed;
+        var failed = chainFailedNodes();
+        var ids = [];
+        for (var i = 0; i < failed.length; i += 1) ids.push(failed[i].id);
+        if (state.chain.removeFailedConfirm) {
+            var same = Array.isArray(state.chain.removeFailedIds) && state.chain.removeFailedIds.length === ids.length;
+            if (same) {
+                for (var j = 0; j < ids.length; j += 1) {
+                    if (state.chain.removeFailedIds.indexOf(ids[j]) < 0) { same = false; break; }
+                }
+            }
+            if (!same || state.chain.removeFailedBusy) chainCancelRemoveFailedConfirm();
+        }
+        if (!btn) return;
+        var busy = !!state.chain.removeFailedBusy;
+        var confirming = !!state.chain.removeFailedConfirm;
+        btn.disabled = busy || ids.length === 0;
+        btn.className = "btn " + (confirming ? "btn-danger-solid" : "btn-danger");
+        var busyLabel = state.chain.removeFailedPhase === "testing" ? "复测中…" : "移除中…";
+        var label = busy ? busyLabel : (confirming ? "确定移除" : "失效移除");
+        if (chainEl.btnRemoveFailedText) chainEl.btnRemoveFailedText.textContent = label;
+        if (chainEl.btnRemoveFailedUse) {
+            chainEl.btnRemoveFailedUse.setAttribute("href", confirming ? "#i-check" : "#i-trash");
+        }
+        btn.setAttribute("aria-label", confirming
+            ? "确认移除全部不可用节点（共 " + ids.length + " 个）"
+            : (ids.length > 0 ? "移除全部不可用节点（共 " + ids.length + " 个）" : "失效移除（当前没有不可用节点）"));
+        btn.setAttribute("title", busy
+            ? (state.chain.removeFailedPhase === "testing" ? "正在复测不可用节点，复测后仍不可用才会移除…" : "正在移除不可用节点…")
+            : (confirming
+                ? "再次点击将对不可用节点复测一次，仍不可用的节点才会被移除"
+                : (ids.length > 0 ? "移除全部不可用节点（删除前会复测一次，" + ids.length + " 个）" : "当前没有不可用的节点")));
+    }
+
+    /** 点击「失效移除」：第一次切为「确定移除」确认态（4s 自动还原），再次点击执行批量移除。 */
+    async function chainOnRemoveFailedClick() {
+        if (!state.chain.enabled || state.chain.removeFailedBusy) return;
+        var failed = chainFailedNodes();
+        if (!failed.length) {
+            chainCancelRemoveFailedConfirm();
+            chainUpdateRemoveFailedBtn();
+            return;
+        }
+        if (!state.chain.removeFailedConfirm) {
+            chainClearDeleteConfirm();
+            chainCancelRemoveFailedConfirm();
+            state.chain.removeFailedConfirm = true;
+            state.chain.removeFailedIds = [];
+            for (var i = 0; i < failed.length; i += 1) state.chain.removeFailedIds.push(failed[i].id);
+            chainUpdateRemoveFailedBtn();
+            try {
+                state.chain.removeFailedTimer = window.setTimeout(function () {
+                    if (!state.chain.removeFailedConfirm) return;
+                    chainCancelRemoveFailedConfirm();
+                    chainUpdateRemoveFailedBtn();
+                }, CHAIN_DELETE_CONFIRM_MS);
+            } catch (e) {
+                state.chain.removeFailedTimer = 0;
+            }
+            return;
+        }
+        chainCancelRemoveFailedConfirm();
+        await removeFailedChainNodes();
+    }
+
+    /**
+     * 失效移除：先把待移除的「不可用」节点各复测 1 次（只有 1 次机会，不复用常规 3 次重试），
+     * 复测后恢复可用的节点保留；仍不可用的节点逐个 DELETE /api/chain，成功后转为待撤回灰卡。
+     */
+    async function removeFailedChainNodes() {
+        if (!state.chain.enabled || state.chain.removeFailedBusy) return;
+        var targets = chainFailedNodes();
+        if (!targets.length) {
+            chainUpdateRemoveFailedBtn();
+            return;
+        }
+        chainClearDeleteConfirm();
+        state.chain.removeFailedBusy = true;
+        state.chain.removeFailedPhase = "testing";
+        if (chainEl.btnTestAll) chainEl.btnTestAll.disabled = true;
+        chainUpdateRemoveFailedBtn();
+
+        /* 1) 删除前复测：每个目标只测 1 次，恢复可用的保留 */
+        var testIndex = 0;
+        var testWorkers = [];
+        async function retestWorker() {
+            while (testIndex < targets.length) {
+                var current = targets[testIndex];
+                testIndex += 1;
+                if (chainIndexOfNodeId(current.id) < 0) continue;
+                try {
+                    await testChainNode(current, false, { maxAttempts: 1, allowBusy: true });
+                } catch (e) {
+                    log("复测不可用节点「" + current.name + "」异常：" + chainErrText(e), "err");
+                }
+            }
+        }
+        try {
+            var workerCount = Math.min(CHAIN_TEST_ALL_WORKERS, targets.length);
+            for (var w = 0; w < workerCount; w += 1) testWorkers.push(retestWorker());
+            await Promise.all(testWorkers);
+        } catch (e) {
+            log("复测不可用节点异常：" + chainErrText(e), "err");
+        }
+        /* 复测后仍为 fail 的才移除（测试异常导致状态非 fail 的节点保守保留） */
+        var stillFailed = targets.filter(function (n) {
+            if (!n || !n.id || chainIndexOfNodeId(n.id) < 0) return false;
+            var s = state.chain.statuses[n.id];
+            return !!(s && s.state === "fail");
+        });
+        var recovered = targets.length - stillFailed.length;
+        if (recovered > 0) {
+            log("失效移除复测：" + recovered + " 个节点恢复可用，已保留", "info");
+        }
+        if (!stillFailed.length) {
+            state.chain.removeFailedBusy = false;
+            state.chain.removeFailedPhase = "";
+            if (chainEl.btnTestAll) chainEl.btnTestAll.disabled = !!state.chain.testingAll;
+            chainUpdateRemoveFailedBtn();
+            renderChainList();
+            toast("复测后节点均已恢复可用，未移除", "ok");
+            return;
+        }
+
+        /* 2) 删除仍不可用的节点：删除前固定原始下标，撤回时按原位置插回 */
+        state.chain.removeFailedPhase = "deleting";
+        chainUpdateRemoveFailedBtn();
+        var plan = [];
+        for (var p = 0; p < stillFailed.length; p += 1) {
+            plan.push({ node: stillFailed[p], index: chainIndexOfNodeId(stillFailed[p].id) });
+        }
+        var okCount = 0;
+        var failCount = 0;
+        var lastErr = "";
+        for (var i = 0; i < plan.length; i += 1) {
+            var node = plan[i].node;
+            if (chainIndexOfNodeId(node.id) < 0) continue;
+            var r = null;
+            try {
+                r = await api("/api/chain?id=" + encodeURIComponent(node.id), { method: "DELETE" });
+            } catch (e) {
+                failCount += 1;
+                lastErr = chainErrText(e);
+                log("移除不可用节点「" + node.name + "」失败：" + lastErr, "err");
+                continue;
+            }
+            if (!r.ok || !r.body || r.body.ok !== true) {
+                failCount += 1;
+                lastErr = r.body && r.body.error ? r.body.error : errOf(r);
+                log("移除不可用节点「" + node.name + "」失败：" + lastErr, "err");
+                continue;
+            }
+            var st = state.chain.statuses[node.id] || null;
+            var snapshot = null;
+            if (st && (st.state === "ok" || st.state === "fail")) {
+                snapshot = {};
+                for (var k in st) {
+                    if (Object.prototype.hasOwnProperty.call(st, k)) snapshot[k] = st[k];
+                }
+            }
+            state.chain.nodes = state.chain.nodes.filter(function (n) { return !n || n.id !== node.id; });
+            state.chain.removed.push({ node: node, index: plan[i].index, status: snapshot, restoring: false });
+            delete state.chain.statuses[node.id];
+            chainCacheDrop(node.id);
+            okCount += 1;
+        }
+        state.chain.removeFailedBusy = false;
+        state.chain.removeFailedPhase = "";
+        if (chainEl.btnTestAll) chainEl.btnTestAll.disabled = !!state.chain.testingAll;
+        chainUpdateRemoveFailedBtn();
+        if (okCount > 0) {
+            log("已移除 " + okCount + " 个复测仍不可用的链式节点（可在卡片上撤回）", "ok");
+            var recoveredNote = recovered > 0 ? "（复测后 " + recovered + " 个已恢复可用并保留）" : "";
+            toast(failCount > 0
+                ? "已移除 " + okCount + " 个不可用节点" + recoveredNote + "，另有 " + failCount + " 个移除失败：" + lastErr
+                : "已移除 " + okCount + " 个不可用节点" + recoveredNote + " · 点卡片撤回按钮可恢复", failCount > 0 ? "info" : "ok");
+            renderChainList();
+            renderCmList();
+            return;
+        }
+        if (failCount > 0) {
+            log("移除不可用节点失败：" + lastErr, "err");
+            toast("移除失败：" + lastErr, "err");
+        }
     }
 
     /* ---------- 删除：行内二次确认（删除 → 确定）→ 灰卡保留 → 撤回图标恢复 ---------- */
@@ -5126,7 +5619,11 @@
      */
     function chainOnDeleteClick(node) {
         if (!state.chain.enabled || !node || !node.id) return;
-        if (chainDragState || chainPress) return;
+        if (chainDragState || chainPress || state.chain.removeFailedBusy) return;
+        if (state.chain.removeFailedConfirm) {
+            chainCancelRemoveFailedConfirm();
+            chainUpdateRemoveFailedBtn();
+        }
         if (state.chain.confirmDeleteId !== node.id) {
             chainClearDeleteConfirm();
             state.chain.confirmDeleteId = node.id;
@@ -5359,7 +5856,8 @@
                 host: node.host,
                 port: node.port,
                 username: node.username || "",
-                password: node.password || ""
+                password: node.password || "",
+                restore: true
             };
         } else {
             payload = {
@@ -5369,7 +5867,8 @@
                 host: node.host,
                 port: node.port,
                 username: node.username || "",
-                password: node.password || ""
+                password: node.password || "",
+                restore: true
             };
         }
         entry.restoring = true;
@@ -5397,7 +5896,15 @@
             return;
         }
         state.chain.removed = state.chain.removed.filter(function (it) { return it !== entry; });
-        var pos = Math.max(0, Math.min(Number(entry.index) || 0, state.chain.nodes.length));
+        /* 原下标扣掉仍处于待撤回状态、原位置在它之前的节点数：批量移除 / 多次删除后撤回仍能回到正确位置 */
+        var originalIndex = Number(entry.index) || 0;
+        var absentBefore = 0;
+        for (var ri = 0; ri < state.chain.removed.length; ri += 1) {
+            var other = state.chain.removed[ri];
+            if (!other || other === entry) continue;
+            if ((Number(other.index) || 0) < originalIndex) absentBefore += 1;
+        }
+        var pos = Math.max(0, Math.min(originalIndex - absentBefore, state.chain.nodes.length));
         state.chain.nodes.splice(pos, 0, saved);
         if (entry.status) state.chain.statuses[saved.id] = entry.status;
         log("已撤回删除并恢复链式节点「" + saved.name + "」", "ok");
@@ -5453,7 +5960,27 @@
 
     function chainHostLooksValid(host) {
         if (!host || host.length > 253) return false;
-        return /^[A-Za-z0-9._:\-]+$/.test(host);
+        if (!/^[A-Za-z0-9._:\-]+$/.test(host)) return false;
+        if (host.indexOf(":") >= 0) return true; // IPv6 由后端 URL 解析做最终判定
+        // 与后端 normalizeChainHost 同规则：小写、去末尾根点后逐标签校验，
+        // 空标签 / 连字符开头结尾 / 纯数字但不是严格点分四段一律不合法。
+        var name = host.toLowerCase();
+        if (name.charAt(name.length - 1) === ".") name = name.slice(0, -1);
+        if (!name) return false;
+        var labels = name.split(".");
+        var allNumeric = true;
+        for (var i = 0; i < labels.length; i += 1) {
+            var label = labels[i];
+            if (!label || label.length > 63 || label.charAt(0) === "-" || label.charAt(label.length - 1) === "-") return false;
+            if (!/^\d+$/.test(label)) allNumeric = false;
+        }
+        if (allNumeric) {
+            if (labels.length !== 4) return false;
+            for (var j = 0; j < labels.length; j += 1) {
+                if ((labels[j].length > 1 && labels[j].charAt(0) === "0") || Number(labels[j]) > 255) return false;
+            }
+        }
+        return true;
     }
 
     /** 校验自定义表单里的代理字段（不含名称）；返回 {error, payload}。 */
@@ -6729,6 +7256,7 @@
             });
         }
         if (chainEl.btnTestAll) chainEl.btnTestAll.addEventListener("click", runSafely(testAllChainNodes));
+        if (chainEl.btnRemoveFailed) chainEl.btnRemoveFailed.addEventListener("click", runSafely(chainOnRemoveFailedClick));
 
         if (chainEl.modalClose) {
             chainEl.modalClose.addEventListener("click", function () {
