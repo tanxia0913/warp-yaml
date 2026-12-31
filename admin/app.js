@@ -822,9 +822,18 @@
         }
     }
 
+    /** 按后端构建号刷新链式面板小字：>= 阈值补 OpenRung，否则恢复原文案。 */
+    function updateChainSubtitle(build) {
+        var node = $("chain-subtitle");
+        if (!node) return;
+        var num = typeof build === "number" && isFinite(build) ? build : 0;
+        node.textContent = num >= CHAIN_OPENRUNG_MIN_BUILD ? CHAIN_SUBTITLE_WITH_OPENRUNG : CHAIN_SUBTITLE_DEFAULT;
+    }
+
     function loadVersion() {
         /* 先复位为兜底版本号：避免重试 / 换数据源时残留上一次的旧值。 */
         showVersion(DEFAULT_VERSION);
+        updateChainSubtitle(0);
         /* 整条链包 try：同步抛错也不能从 boot() 冒出未捕获异常。 */
         try {
             requestPublicVersionJson().then(function (body) {
@@ -832,16 +841,19 @@
                 showVersion(body ? shortVersion(body.Version) : "");
                 state.chain.version = versionText;
                 state.chain.build = chainBuildNumber(versionText);
+                updateChainSubtitle(state.chain.build);
                 // 版本门控：只有后端构建号达标才展示并初始化链式管理；
                 // /version 失败 / 格式非法 / 最后一段非数字时保持隐藏，且不发起任何链式请求。
                 if (state.chain.build >= CHAIN_MIN_BUILD) enableChainPanel();
             }).catch(function () {
                 /* 网络异常 / 链上抛错：回落到兜底版本号 */
                 showVersion(DEFAULT_VERSION);
+                updateChainSubtitle(0);
             });
         } catch (e) {
             /* 同步抛错：回落到兜底版本号，不影响面板其它加载 */
             showVersion(DEFAULT_VERSION);
+            updateChainSubtitle(0);
         }
     }
 
@@ -3504,6 +3516,10 @@
     /* 版本门控阈值：/version 的 Version 最后一段数字 >= 该值才展示链式管理。
        旧版后端没有 /api/check、/api/chain，隐藏状态下不发起任何链式请求。 */
     var CHAIN_MIN_BUILD = 20261227160310;
+    /* OpenRung 内置提示门槛：后端构建号 >= 20261231234000 时在链式面板小字里补充 OpenRung 说明。 */
+    var CHAIN_OPENRUNG_MIN_BUILD = 20261231234000;
+    var CHAIN_SUBTITLE_DEFAULT = "已内置 VPN Gate 住宅节点链式代理";
+    var CHAIN_SUBTITLE_WITH_OPENRUNG = "已内置 VPN Gate 住宅节点与 OpenRung 节点链式代理";
 
     /* CM 代理池三个列表（第三方源，走 fetchWithAutoMirror 多源抢占拉取）
        前端自动汇总三种协议，不再让用户选协议 */
