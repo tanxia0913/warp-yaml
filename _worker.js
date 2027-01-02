@@ -2359,7 +2359,7 @@ function endpointNodeCount(entry, portCount) {
  * @param {object} [endpoints] 端点配置（缺省用内置 CFG.endpoints；可为在线拉取后的合并结果）
  * @returns {object} 统计对象（`ok` + 各协议节点数 + `total`）
  */
-function 统计节点数(endpoints = CFG.endpoints) {
+function 统计节点数(endpoints = CFG.endpoints, includeIpv6 = false) {
     const counts = {};
     let total = 0;
     for (const protocol of PROTOCOL_ORDER) {
@@ -2372,6 +2372,12 @@ function 统计节点数(endpoints = CFG.endpoints) {
         const portCount = rawPorts.length ? rawPorts.length : 1;
         let count = 0;
         for (const entry of entries) count += endpointNodeCount(entry, portCount);
+        // IPv6 来源请求时订阅会追加 ipv6s 补充节点（端口复用 ports），统计须一并计入，
+        // 与 expandEndpoints(includeIpv6) 的展开规则一致（见 issue #53）。
+        if (includeIpv6) {
+            const ipv6s = config ? normalizeIpv6s(config.ipv6s) : null;
+            if (ipv6s) for (const entry of ipv6s) count += endpointNodeCount(entry, portCount);
+        }
         counts[protocol] = count;
         total += count;
     }
@@ -4937,9 +4943,9 @@ async function handleSub(env, url, ua, includeIpv6 = false) {
  * @param {string} [ua] 访问者请求的 User-Agent（原样透传给上游；空串则上游请求不设置 UA 头）
  * @returns {Promise<Response>} 统计响应（JSON；HEAD 无正文）
  */
-async function handleStats(env, method = "GET", ua = "") {
+async function handleStats(env, method = "GET", ua = "", includeIpv6 = false) {
     const endpoints = await resolveEndpoints(env, ua);
-    const stats = 统计节点数(endpoints);
+    const stats = 统计节点数(endpoints, includeIpv6);
     if (method === "HEAD") return new Response(null, { status: 200, headers: JSON_HEADERS });
     return json(stats);
 }
@@ -7609,7 +7615,7 @@ export default {
             /* ---- 公开统计：免鉴权、不读 KV（必须排在 /api 前缀鉴权块之前） ---- */
             if (pathname === "/stats" || pathname === "/api/stats") {
                 if (method !== "GET" && method !== "HEAD") return text("请用 GET", 405);
-                return await handleStats(env, method, ua);
+                return await handleStats(env, method, ua, isIpv6Request(request));
             }
 
             /* ---- 登录页 / ---- */
